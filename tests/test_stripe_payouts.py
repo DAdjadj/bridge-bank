@@ -19,6 +19,7 @@ from actual.database import strong_reference_session
 from actual.queries import create_account, create_transaction, get_transactions
 
 from app import sync, log_redact
+REAL_LOAD_RULES, REAL_RUN_RULES = sync._load_ruleset_tolerant, sync._run_ruleset_tolerant
 from app.providers.stripe_payouts import plan_upcoming, StripePayoutsProvider, StripeKeyError
 
 UTC = datetime.timezone.utc
@@ -81,6 +82,14 @@ class PlanTest(unittest.TestCase):
     def test_no_estimates_for_manual_payouts(self):
         manual = [dict(p, automatic=False) for p in HISTORY]
         self.assertEqual(self.plan(manual, [sale(2831, (2026, 12, 2), (2026, 12, 4))]), [])
+
+    def test_no_estimates_before_stripe_ever_paid_out(self):
+        self.assertEqual(self.plan([], [sale(2831, (2026, 12, 2), (2026, 12, 4))], available=1000), [])
+
+    def test_manual_payout_history_outside_the_window_still_counts(self):
+        manual = [dict(p, automatic=False) for p in HISTORY]
+        balance = {"available": [{"amount": 1000, "currency": "eur"}]}
+        self.assertEqual(plan_upcoming([], balance, [], TODAY, recent=manual), [])
 
     def test_money_already_available_goes_with_the_next_payout(self):
         [est] = self.plan(HISTORY, available=1000)
@@ -275,6 +284,46 @@ class PayoutRowsTest(unittest.TestCase):
         [t] = self.rows()
         self.assertEqual(t.get_amount(), Decimal("30.00"))
         self.assertEqual(t.get_date(), datetime.date(2026, 12, 7))
+
+    def test_two_equal_payouts_the_bank_could_not_tell_apart(self):
+        """Rows on 4 and 6 Dec, one deposit on 5 Dec: the bank adds its own copy
+        (a tie), and once the 4 Dec payout has arrived its row goes."""
+        self.stripe(self.po("po_a", 28.31, 4), self.po("po_b", 28.31, 6))
+        self.bank(bank_deposit("ref-1", 28.31, 5))
+        self.assertEqual(len(self.rows()), 3)
+
+        with patch.object(sync.datetime, "date", wraps=datetime.date) as d:
+            d.today.return_value = datetime.date(2026, 12, 5)
+            self.stripe(self.po("po_b", 28.31, 6))  # po_a is paid and past: no longer listed
+        rows = self.rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sorted(t.financial_id or "" for t in rows), ["", "ref-1"])
+
+    def test_disconnect_takes_rows_no_bank_took_over(self):
+        self.stripe(self.po("po_1", 28.34, 5), self.po("po_2", 10.00, 9))
+        self.bank(bank_deposit("ref-1", 28.34, 5))
+        with patch.object(sync, "_load_state", return_value=self.state), \
+             patch.object(sync, "_save_state"):
+            self.assertEqual(sync.remove_payout_rows(dict(STRIPE)), 1)
+        [t] = self.rows()
+        self.assertEqual(t.financial_id, "ref-1")
+        self.assertEqual(self.state["accounts"]["2"]["payout_rows"], {})
+
+    def test_rules_run_when_the_bank_takes_a_row_over(self):
+        from actual.queries import create_rule, get_or_create_category
+        from actual.rules import Rule, Condition, Action, ConditionType
+        income = get_or_create_category(self.session, "Income")
+        create_rule(self.session, Rule(
+            conditions=[Condition(field="imported_description", op=ConditionType.CONTAINS, value="STRIPE")],
+            actions=[Action(field="category", value=income.id)], operation="and"))
+        self.session.commit()
+        self.stripe(self.po("po_1", 28.34, 5))
+        with patch.object(sync, "_load_ruleset_tolerant", REAL_LOAD_RULES), \
+             patch.object(sync, "_run_ruleset_tolerant", REAL_RUN_RULES):
+            self.bank(bank_deposit("ref-1", 28.34, 6))
+        [t] = self.rows()
+        self.assertEqual(t.category.name, "Income")
+        self.assertEqual(t.get_date(), datetime.date(2026, 12, 6))
 
     def test_stripe_row_is_never_a_transfer_candidate(self):
         self.stripe(self.po("po_1", 28.34, 5))

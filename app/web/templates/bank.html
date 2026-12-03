@@ -263,7 +263,7 @@
     <form method="POST" id="payouts-form">
       <input type="hidden" name="action" value="connect_payouts">
       <input type="hidden" name="provider_name" value="stripe">
-      <div class="field-hint" style="margin:0 0 0.4rem;">Adds what Stripe is paying you to the account it lands in, dated the day it arrives. Sales still pending show as an estimate until Stripe makes the payout. When your bank's deposit comes in, it takes over the same row, so nothing shows twice.</div>
+      <div class="field-hint" style="margin:0 0 0.4rem;">Adds what Stripe is paying you to the account it lands in, dated the day it arrives. Sales still pending show as an estimate until Stripe makes the payout. When your bank's deposit comes in, it takes over the same row, so nothing shows twice. Bridge Budget counts these from their day; plain Actual Budget counts a future transaction as soon as it's added.</div>
       <label>Stripe restricted key</label>
       <input type="password" name="cred_api_key" id="payouts-key" placeholder="rk_live_..." autocomplete="off" required oninput="checkPayoutsReady()">
       <div class="field-hint">In Stripe, go to Developers &rarr; API keys &rarr; Create restricted key. Set Balance and Payouts to Read and leave everything else as None. <a href="https://dashboard.stripe.com/apikeys/create" target="_blank">Open Stripe &rarr;</a></div>
@@ -533,6 +533,8 @@
       placeholder.value = '';
       placeholder.textContent = 'Choose an Actual Budget account';
       select.appendChild(placeholder);
+      // Not balance-only accounts: their sync replaces every transaction.
+      accounts = accounts.filter(function (a) { return a.synced_as !== 'balance' && a.synced_as !== 'payouts'; });
       // Accounts a bank syncs into first: that's where payouts land.
       accounts.sort(function (a, b) { return (b.synced_by ? 1 : 0) - (a.synced_by ? 1 : 0); });
       accounts.forEach(function (acc) {

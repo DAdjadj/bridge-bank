@@ -895,9 +895,19 @@ def actual_accounts_api():
                if a.get("actual_account_id") and a.get("sync_mode") != "payouts"}
     return jsonify([
         {"id": a["id"], "name": a["name"],
-         "synced_by": holders[a["id"]]["id"] if a["id"] in holders else None}
+         "synced_by": holders[a["id"]]["id"] if a["id"] in holders else None,
+         "synced_as": holders[a["id"]].get("sync_mode") if a["id"] in holders else None}
         for a in _actual_accounts() if not a["closed"]
     ])
+
+def _remove_payout_rows(account):
+    """Best effort: Stripe rows nobody's bank took over leave with the connection."""
+    try:
+        removed = sync.remove_payout_rows(account)
+        if removed:
+            logger.info("Removed %d Stripe payout rows no bank took over", removed)
+    except Exception as e:
+        logger.warning("Could not remove Stripe payout rows: %s", e)
 
 def _connect_payouts(form):
     """Connect Stripe payouts to an Actual account a bank already syncs into.
@@ -981,6 +991,8 @@ def change_actual_account():
     if account.get("actual_account_id") == target_id:
         db.update_bank_account_field(account_id, "actual_account", target["name"])
         return redirect(url_for("bank"))
+    if account.get("sync_mode") == "payouts":
+        _remove_payout_rows(account)
     db.update_bank_account_field(account_id, "actual_account_id", target_id)
     db.update_bank_account_field(account_id, "actual_account", target["name"])
     # Pending transactions were imported into the previous account. Left in
@@ -2269,6 +2281,8 @@ def disconnect():
     account_id = request.form.get("account_id")
     if account_id:
         account = db.get_bank_account(int(account_id))
+        if account and account.get("sync_mode") == "payouts":
+            _remove_payout_rows(account)
         db.remove_bank_account(int(account_id))
         result = _sync_bank_seats(db.get_all_bank_accounts())
         if not result.get("ok") and not result.get("network") and account:

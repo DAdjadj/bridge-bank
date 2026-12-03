@@ -848,17 +848,23 @@ def _find_manual_entry(existing, claimed_ids, date, amount, bank_payee):
         return None
     return first
 
-def _claim_manual_entry(manual, ref, bank_payee, cleared, bank_notes=None):
+def _claim_manual_entry(manual, ref, bank_payee, cleared, bank_notes=None, bank_date=None):
     """Link a hand-added transaction to its bank line, leaving what the person typed alone.
 
-    A Stripe payout row's note ("on its way, arrives ...") is Bridge Bank's own
-    words, not the person's, so it gives way to the bank's.
+    A Stripe payout row ("on its way, arrives ...") is Bridge Bank's own guess,
+    not the person's, so it takes the bank's note and date. Returns True for
+    one of those: the caller runs the rules on it, as on any new import.
     """
     manual.financial_id         = ref or None
     manual.imported_description = bank_payee
     manual.cleared              = cleared
-    if bank_notes is not None and _is_payout_row_note(manual.notes):
+    if not _is_payout_row_note(manual.notes):
+        return False
+    if bank_notes is not None:
         manual.notes = bank_notes
+    if bank_date is not None:
+        manual.set_date(bank_date)
+    return True
 
 def _find_pending_for_booking(existing, pending_map, ref):
     """Find the pending copy of a booking whose amount or date changed on settling.
@@ -1786,9 +1792,12 @@ def _apply_payout_rows(session, account_obj, existing, rows, upcoming, today):
                 spare.remove(near)
                 t = live(rows.pop(near))
         if t is None:
-            if (_bank_already_has(existing, u["date"], amount, claimed)
-                    or _typed_by_hand(existing, u["date"], amount, claimed)):
-                rows[key] = {"txn": None, "date": u["date"].isoformat(), "done": True}
+            match = _typed_by_hand(existing, u["date"], amount, claimed)
+            if match is None and u["kind"] == "payout":
+                match = _bank_already_has(existing, u["date"], amount, claimed)
+            if match is not None:
+                claimed.add(str(match.id))
+                rows[key] = {"txn": str(match.id), "date": u["date"].isoformat(), "done": True}
                 continue
             t = create_transaction(session, u["date"], account_obj, "Stripe", u["note"],
                                    amount=amount, cleared=False)
@@ -1814,10 +1823,58 @@ def _apply_payout_rows(session, account_obj, existing, rows, upcoming, today):
             t.delete()
             removed += 1
 
+    # A payout that has arrived but whose row the bank did not take over (two
+    # rows of the same amount, a date further off than the match allows): the
+    # bank added its own copy, so this row would count the money twice.
+    for key, entry in rows.items():
+        if entry.get("done") or key in wanted or key.startswith("est:"):
+            continue
+        t = live(entry)
+        if t is None or t.get_date() >= today:
+            continue
+        deposit = _bank_already_has(existing, t.get_date(), t.get_amount(), claimed)
+        if deposit is not None:
+            claimed.add(str(deposit.id))
+            t.delete()
+            entry["done"] = True
+            removed += 1
+
     cutoff = (today - datetime.timedelta(days=PAYOUT_FORGET_DAYS)).isoformat()
     for key in [k for k, e in rows.items() if e.get("date", "") < cutoff]:
         del rows[key]
     return added, changed, removed, new_txn
+
+def remove_payout_rows(account):
+    """Take this Stripe connection's rows that no bank took over out of Actual.
+
+    For Disconnect, and before pointing it at another account: left behind they
+    would be money that never comes. Rows the bank took over, and anything the
+    person changed the note of, stay. Returns how many were removed.
+    """
+    from actual.database import Transactions
+    state = _load_state()
+    acct_state = state.get("accounts", {}).get(str(account.get("id")), {})
+    rows = acct_state.get("payout_rows") or {}
+    ids = [e["txn"] for e in rows.values() if e.get("txn") and not e.get("done")]
+    removed = 0
+    if ids:
+        def remove():
+            n = 0
+            with _actual_client(bank_label(account)) as actual:
+                for txn_id in ids:
+                    t = actual.session.get(Transactions, txn_id)
+                    if (t is None or t.tombstone or t.financial_id or t.imported_description
+                            or not _is_payout_row_note(t.notes)):
+                        continue
+                    t.delete()
+                    n += 1
+                actual.commit()
+            return n
+        removed = _run_actual_with_retries(bank_label(account), remove)
+    if acct_state:
+        acct_state["payout_rows"] = {}
+        _save_state(state)
+    return removed
 
 def _sync_payouts_account(account, state):
     """Add what Stripe is paying out to the Actual account the bank syncs into."""
@@ -1968,6 +2025,7 @@ def _sync_account(account, state):
                 already_matched = existing[:]
                 claimed_ids    = set()
                 new_txn        = []
+                payout_claims  = []
 
             skip_pending = bool(account.get("skip_pending"))
             prefer_transaction_date = bool(account.get("prefer_transaction_date"))
@@ -1996,7 +2054,9 @@ def _sync_account(account, state):
                             if slot is not None:
                                 manual = _find_manual_entry(existing, claimed_ids, date, amount, payee)
                                 if manual is not None:
-                                    _claim_manual_entry(manual, ref, payee, cleared=False, bank_notes=notes)
+                                    if _claim_manual_entry(manual, ref, payee, cleared=False,
+                                                           bank_notes=notes, bank_date=date):
+                                        payout_claims.append(manual)
                                     already_matched.append(manual)
                                     claimed_ids.add(str(manual.id))
                                     pending_map[slot] = str(manual.id)
@@ -2083,7 +2143,9 @@ def _sync_account(account, state):
                                     continue
                                 manual = _find_manual_entry(existing, claimed_ids, date, amount, payee)
                                 if manual is not None:
-                                    _claim_manual_entry(manual, ref, payee, cleared=True, bank_notes=notes)
+                                    if _claim_manual_entry(manual, ref, payee, cleared=True,
+                                                           bank_notes=notes, bank_date=date):
+                                        payout_claims.append(manual)
                                     already_matched.append(manual)
                                     claimed_ids.add(str(manual.id))
                                     if ref:
@@ -2127,6 +2189,12 @@ def _sync_account(account, state):
                                           f"run on {len(new_txn)} new")
                     _run_ruleset_tolerant(ruleset, new_txn)
                     _run_rules_on_transfer_counterparts(actual, new_txn, ruleset)
+                    # Stripe rows the deposit took over now carry the bank's
+                    # payee text: rules keyed on it apply, unless a category
+                    # was already picked.
+                    uncategorized = [t for t in payout_claims if not t.category_id]
+                    if uncategorized:
+                        _run_ruleset_tolerant(ruleset, uncategorized)
             except Exception as e:
                 log.error("Error applying rules: %s", e)
                 diag.problem("Actual", f"{bank}: rules could not run ({type(e).__name__})")

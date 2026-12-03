@@ -150,7 +150,10 @@ class StripePayoutsProvider:
             tzinfo=datetime.timezone.utc)
         txns = self._list(credentials, "/balance_transactions",
                           {"created[gte]": int(pending_since.timestamp())})
-        return plan_upcoming(payouts, balance, txns, today)
+        # The latest payouts whatever their date: how this account gets paid
+        # (automatic or by hand) and how long a payout takes to arrive.
+        recent = self._get(credentials, "/payouts", {"limit": 20}).get("data") or []
+        return plan_upcoming(payouts, balance, txns, today, recent=recent)
 
 
 def _payout_currency(payouts, balance):
@@ -173,8 +176,12 @@ def _payout_lag_days(payouts):
     return int(statistics.median(lags)) if lags else DEFAULT_PAYOUT_DAYS
 
 
-def plan_upcoming(payouts, balance, txns, today):
-    """The rows Bridge Bank should have, from what Stripe returned. No I/O."""
+def plan_upcoming(payouts, balance, txns, today, recent=None):
+    """The rows Bridge Bank should have, from what Stripe returned. No I/O.
+
+    recent: the account's latest payouts, any date (defaults to payouts).
+    """
+    recent = payouts if recent is None else recent
     currency = _payout_currency(payouts, balance)
     out = []
     for p in payouts:
@@ -194,11 +201,11 @@ def plan_upcoming(payouts, balance, txns, today):
                         "status": status,
                         "note": f"Stripe payout on its way, arrives {short_day(arrives)}"})
 
-    # Estimates only make sense when Stripe pays out by itself.
-    automatic = any(p.get("automatic") for p in payouts) or not payouts
-    if not automatic:
+    # Estimates only make sense when Stripe pays out by itself. With no payout
+    # yet there is nothing to say when money would arrive, so none either.
+    if not any(p.get("automatic") for p in recent):
         return out
-    lag = _payout_lag_days(payouts)
+    lag = _payout_lag_days(recent)
     by_day = defaultdict(lambda: [Decimal(0), 0, set()])
     for t in txns:
         if t.get("status") != "pending" or t.get("currency") != currency:
