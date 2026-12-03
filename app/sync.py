@@ -1721,6 +1721,22 @@ def _bank_already_has(existing, date, amount, claimed_ids):
             return t
     return None
 
+def _typed_by_hand(existing, date, amount, claimed_ids):
+    """A Stripe payment the person added themselves: theirs stands, and the bank
+    deposit takes it over as usual. A second row next to it would leave the bank
+    unable to tell which one it is."""
+    target = round(decimal.Decimal(amount) * 100)
+    for t in existing:
+        if str(t.id) in claimed_ids or t.amount != target or _is_payout_row_note(t.notes):
+            continue
+        if getattr(t, "financial_id", None) or getattr(t, "imported_description", None):
+            continue
+        if not _same_payee(getattr(getattr(t, "payee", None), "name", None), "Stripe"):
+            continue
+        if abs((t.get_date() - date).days) <= PAYOUT_REUSE_DAYS:
+            return t
+    return None
+
 def _apply_payout_rows(session, account_obj, existing, rows, upcoming, today):
     """Make the account's Stripe rows match what Stripe says is coming.
 
@@ -1770,7 +1786,8 @@ def _apply_payout_rows(session, account_obj, existing, rows, upcoming, today):
                 spare.remove(near)
                 t = live(rows.pop(near))
         if t is None:
-            if _bank_already_has(existing, u["date"], amount, claimed):
+            if (_bank_already_has(existing, u["date"], amount, claimed)
+                    or _typed_by_hand(existing, u["date"], amount, claimed)):
                 rows[key] = {"txn": None, "date": u["date"].isoformat(), "done": True}
                 continue
             t = create_transaction(session, u["date"], account_obj, "Stripe", u["note"],

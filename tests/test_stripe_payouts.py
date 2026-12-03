@@ -256,6 +256,19 @@ class PayoutRowsTest(unittest.TestCase):
         self.stripe(self.po("po_1", 28.34, 3))
         self.assertEqual(len(self.rows()), 1)
 
+    def test_a_stripe_row_typed_by_hand_is_left_alone(self):
+        create_transaction(self.session, datetime.date(2026, 12, 8), self.account, "Stripe",
+                           "Bbank", amount=28.31, cleared=False)
+        self.session.commit()
+        self.stripe(self.po("est:2026-12-08", 28.31, 8, kind="estimate"))
+        [t] = self.rows()
+        self.assertEqual(t.notes, "Bbank")
+
+        self.bank(bank_deposit("ref-1", 28.31, 8))
+        [t] = self.rows()
+        self.assertEqual(t.financial_id, "ref-1")
+        self.assertEqual(t.notes, "Bbank")
+
     def test_amount_or_day_change_updates_the_row(self):
         self.stripe(self.po("po_1", 28.34, 5))
         self.stripe(self.po("po_1", 30.00, 7))
