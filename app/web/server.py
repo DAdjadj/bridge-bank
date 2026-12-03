@@ -892,12 +892,61 @@ def actual_accounts_api():
     if request.args.get("detail") != "1":
         return jsonify(_actual_account_names())
     holders = {a.get("actual_account_id"): a for a in db.get_all_bank_accounts()
-               if a.get("actual_account_id")}
+               if a.get("actual_account_id") and a.get("sync_mode") != "payouts"}
     return jsonify([
         {"id": a["id"], "name": a["name"],
          "synced_by": holders[a["id"]]["id"] if a["id"] in holders else None}
         for a in _actual_accounts() if not a["closed"]
     ])
+
+def _connect_payouts(form):
+    """Connect Stripe payouts to an Actual account a bank already syncs into.
+
+    Returns an error message for the page, or None once it is saved.
+    """
+    from ..providers import get_provider
+    from ..providers.stripe_payouts import StripeKeyError
+    from .. import crypto
+    key = (form.get("cred_api_key") or "").strip()
+    target_id = (form.get("actual_account_id") or "").strip()
+    if not key:
+        return "Paste your Stripe restricted key."
+    if not target_id:
+        return "Choose the Actual Budget account your payouts land in."
+    current_accounts = db.get_all_bank_accounts()
+    if any(a.get("sync_mode") == "payouts" and a.get("actual_account_id") == target_id
+           for a in current_accounts):
+        return "Stripe payouts already go into that account."
+    error = _ensure_global_bank_capacity(current_accounts, new_seats=1)
+    if error:
+        return error
+    available = _actual_accounts()
+    if not available:
+        return "Could not reach Actual Budget to check the account. Please try again."
+    target = next((a for a in available if a["id"] == target_id and not a["closed"]), None)
+    if not target:
+        return "That account is not an open account in Actual Budget. Please choose another."
+    provider = get_provider("stripe")
+    try:
+        provider.validate_credentials({"api_key": key})
+    except StripeKeyError as e:
+        return str(e)
+    except Exception as e:
+        logger.warning("Could not check the Stripe key: %s", e)
+        return "Could not reach Stripe to check the key. Please try again."
+    account_id = db.add_bank_account(
+        session_id="", account_uid="", bank_name=provider.display_name, bank_country="",
+        actual_account=target["name"], provider="stripe",
+        provider_credentials=crypto.encrypt_credentials({"api_key": key}),
+        sync_mode="payouts",
+    )
+    db.update_bank_account_field(account_id, "actual_account_id", target_id)
+    seat_error = _claim_bank_seat(db.get_bank_account(account_id))
+    if seat_error:
+        db.remove_bank_account(account_id)
+        return seat_error
+    logger.info('Stripe payouts now go into "%s"', target["name"])
+    return None
 
 @app.route("/bank/actual-account", methods=["POST"])
 def change_actual_account():
@@ -920,8 +969,11 @@ def change_actual_account():
             "That account is not an open account in Actual Budget. Please choose another."))
     # Two bank accounts writing into one Actual account would merge two
     # balances and double up transfers between them.
-    holder = next((a for a in db.get_all_bank_accounts()
-                   if a["id"] != account_id and a.get("actual_account_id") == target_id), None)
+    # Stripe payouts share a bank's account on purpose, either way round.
+    holder = None if account.get("sync_mode") == "payouts" else next(
+        (a for a in db.get_all_bank_accounts()
+         if a["id"] != account_id and a.get("actual_account_id") == target_id
+         and a.get("sync_mode") != "payouts"), None)
     if holder:
         return redirect(url_for("bank") + "?error=" + quote(
             '"%s" already receives transactions from %s. Each Actual Budget account can only '
@@ -1107,6 +1159,13 @@ def bank():
                         _start_scheduler_if_ready()
                         threading.Thread(target=sync.run, daemon=True).start()
                         return redirect(url_for("bank", success=1))
+
+        elif action == "connect_payouts":
+            error = _connect_payouts(request.form)
+            if not error:
+                _start_scheduler_if_ready()
+                threading.Thread(target=sync.run, daemon=True).start()
+                return redirect(url_for("bank", success=1))
 
         elif action == "cancel":
             _mark_auth_cancelled()

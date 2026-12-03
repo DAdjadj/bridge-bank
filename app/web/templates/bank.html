@@ -105,13 +105,15 @@
           <div style="margin-top:8px;font-size:12px;color:var(--text-2);">
             {% if a.sync_mode == 'balance' %}
             {{ loop.index }}. {{ a.bank_name }} &rarr; {{ a.actual_account }} <span style="font-size:10px;color:var(--muted);margin-left:4px;">balance only</span>
+            {% elif a.sync_mode == 'payouts' %}
+            {{ loop.index }}. {{ a.bank_name }} payouts &rarr; {{ a.actual_account }} <span style="font-size:10px;color:var(--muted);margin-left:4px;">added ahead of the bank</span>
             {% else %}
             {{ loop.index }}. {{ a.bank_name }} ({{ a.bank_country }}) &rarr; {{ a.actual_account }}
             {% endif %}
             <button type="button" id="change-actual-btn-{{ a.id }}" onclick="openActualPicker({{ a.id }})" style="background:none;border:none;cursor:pointer;font-size:11px;color:var(--text-2);text-decoration:underline;padding:0;margin-left:6px;">Change</button>
           </div>
           <form method="POST" action="/bank/actual-account" id="change-actual-form-{{ a.id }}" style="display:none;margin-top:8px;gap:4px;align-items:center;flex-wrap:wrap;"
-                data-balance="{{ '1' if a.sync_mode == 'balance' else '0' }}" data-current="{{ a.actual_account_id or '' }}"
+                data-balance="{{ '1' if a.sync_mode == 'balance' else '0' }}" data-payouts="{{ '1' if a.sync_mode == 'payouts' else '0' }}" data-current="{{ a.actual_account_id or '' }}"
                 onsubmit="return confirmActualChange(this);">
             <input type="hidden" name="account_id" value="{{ a.id }}">
             <select name="actual_account_id" required style="font-size:11px;padding:4px 6px;max-width:220px;"><option value="">Loading accounts...</option></select>
@@ -121,7 +123,7 @@
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
           <button type="button" class="btn btn-ghost" style="font-size:11px;padding:6px 10px;" onclick="syncAccount({{ a.id }}, this)">Sync now</button>
-          {% if a.sync_mode != 'balance' %}
+          {% if a.sync_mode not in ('balance', 'payouts') %}
           <div>
             <button type="button" class="btn btn-ghost" style="font-size:11px;padding:6px 10px;" onclick="this.style.display='none';this.nextElementSibling.style.display='flex';" id="reset-btn-{{ a.id }}">Reset sync</button>
             <form method="POST" action="/reset-sync" style="display:none;gap:4px;align-items:center;" id="reset-form-{{ a.id }}" onsubmit="return confirm('Reset sync for this account? Transactions from the selected date will be re-imported on the next sync.');">
@@ -138,7 +140,7 @@
           </form>
         </div>
       </div>
-      {% if a.sync_mode != 'balance' and a.session_expiry %}
+      {% if a.sync_mode not in ('balance', 'payouts') and a.session_expiry %}
       <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted);">
         <span>Expires {{ a.session_expiry[:10] }}</span>
         <form method="POST" action="/bank/reauthorise" style="display:inline;">
@@ -149,7 +151,7 @@
         </form>
       </div>
       {% endif %}
-      {% if a.sync_mode != 'balance' %}
+      {% if a.sync_mode not in ('balance', 'payouts') %}
       <div style="margin-top:8px;">
         <form method="POST" action="/toggle-skip-pending" style="display:inline;" id="skip-pending-form-{{ a.id }}">
           <input type="hidden" name="account_id" value="{{ a.id }}">
@@ -189,6 +191,7 @@
     <div style="display:flex;gap:4px;margin-bottom:1rem;background:var(--bp-deep);border-radius:8px;padding:3px;border:1px solid var(--line);">
       <button type="button" id="mode-bank-btn" onclick="setMode('bank')" style="flex:1;padding:8px;font-size:12px;font-weight:600;border:none;border-radius:6px;cursor:pointer;background:var(--ink);color:var(--bp);">Bank</button>
       <button type="button" id="mode-provider-btn" onclick="setMode('provider')" style="flex:1;padding:8px;font-size:12px;font-weight:600;border:none;border-radius:6px;cursor:pointer;background:transparent;color:var(--text-2);">Investment / Balance</button>
+      <button type="button" id="mode-payouts-btn" onclick="setMode('payouts')" style="flex:1;padding:8px;font-size:12px;font-weight:600;border:none;border-radius:6px;cursor:pointer;background:transparent;color:var(--text-2);">Stripe payouts</button>
     </div>
     {% endif %}
 
@@ -255,6 +258,22 @@
       <button class="btn btn-primary" type="submit" id="provider-connect-btn" disabled style="background:var(--surface2); opacity:0.5;">Connect provider &rarr;</button>
     </form>
     </div>
+    <!-- Stripe payouts mode -->
+    <div id="mode-payouts" style="display:none;">
+    <form method="POST" id="payouts-form">
+      <input type="hidden" name="action" value="connect_payouts">
+      <input type="hidden" name="provider_name" value="stripe">
+      <div class="field-hint" style="margin:0 0 0.4rem;">Adds what Stripe is paying you to the account it lands in, dated the day it arrives. Sales still pending show as an estimate until Stripe makes the payout. When your bank's deposit comes in, it takes over the same row, so nothing shows twice.</div>
+      <label>Stripe restricted key</label>
+      <input type="password" name="cred_api_key" id="payouts-key" placeholder="rk_live_..." autocomplete="off" required oninput="checkPayoutsReady()">
+      <div class="field-hint">In Stripe, go to Developers &rarr; API keys &rarr; Create restricted key. Set Balance and Payouts to Read and leave everything else as None. <a href="https://dashboard.stripe.com/apikeys/create" target="_blank">Open Stripe &rarr;</a></div>
+      <label>Payouts land in</label>
+      <select name="actual_account_id" id="payouts-account" required onchange="checkPayoutsReady()" style="width:100%;"><option value="">Loading accounts...</option></select>
+      <div class="field-hint">The Actual Budget account your bank syncs into, where Stripe sends your money.</div>
+      <div class="field-hint" style="margin-top:0.8rem;">Uses 1 bank slot.</div>
+      <button class="btn btn-primary" type="submit" id="payouts-connect-btn" disabled style="background:var(--surface2); opacity:0.5;">Connect Stripe &rarr;</button>
+    </form>
+    </div>
     {% endif %}
     <div style="margin-top:12px;text-align:center;font-size:11px;color:var(--muted);">
       {{ bank_seat_usage }}/{{ bank_account_limit }} bank slots used across all machines &middot; <a href="{{ bank_slot_url }}" target="_blank" style="color:var(--text-2);text-decoration:underline;">Add a slot (&euro;10) &rarr;</a>
@@ -306,7 +325,7 @@
         var opt = document.createElement('option');
         opt.value = acc.id;
         opt.textContent = acc.name;
-        if (acc.synced_by && acc.synced_by !== id) {
+        if (acc.synced_by && acc.synced_by !== id && form.dataset.payouts !== '1') {
           opt.disabled = true;
           opt.textContent = acc.name + ' (synced by another bank)';
         }
@@ -322,6 +341,9 @@
     var select = form.querySelector('select');
     if (!select.value || select.value === form.dataset.current) return true;
     var name = select.options[select.selectedIndex].textContent;
+    if (form.dataset.payouts === '1') {
+      return confirm('Add Stripe payouts to "' + name + '" from the next sync? Choose the account your bank syncs into, where Stripe sends the money.');
+    }
     if (form.dataset.balance === '1') {
       return confirm('Sync the balance into "' + name + '"? Balance-only syncing replaces every transaction in that account with a single balance entry, so only choose an account kept for this purpose.');
     }
@@ -481,27 +503,64 @@
 
   // --- Mode toggle ---
   function setMode(mode) {
-    var bankDiv = document.getElementById('mode-bank');
-    var provDiv = document.getElementById('mode-provider');
-    var bankBtn = document.getElementById('mode-bank-btn');
-    var provBtn = document.getElementById('mode-provider-btn');
-    if (!bankDiv || !provDiv) return;
-    if (mode === 'provider') {
-      bankDiv.style.display = 'none';
-      provDiv.style.display = 'block';
-      bankBtn.style.background = 'transparent';
-      bankBtn.style.color = 'var(--text-2)';
-      provBtn.style.background = 'var(--ink)';
-      provBtn.style.color = 'var(--bp)';
-    } else {
-      bankDiv.style.display = 'block';
-      provDiv.style.display = 'none';
-      bankBtn.style.background = 'var(--ink)';
-      bankBtn.style.color = 'var(--bp)';
-      provBtn.style.background = 'transparent';
-      provBtn.style.color = 'var(--text-2)';
-    }
+    var modes = ['bank', 'provider', 'payouts'];
+    if (!document.getElementById('mode-provider')) return;
+    modes.forEach(function (m) {
+      var div = document.getElementById('mode-' + m);
+      var btn = document.getElementById('mode-' + m + '-btn');
+      if (!div || !btn) return;
+      var on = m === mode;
+      div.style.display = on ? 'block' : 'none';
+      btn.style.background = on ? 'var(--ink)' : 'transparent';
+      btn.style.color = on ? 'var(--bp)' : 'var(--text-2)';
+    });
+    if (mode === 'payouts') loadPayoutAccounts();
   }
+
+  // --- Stripe payouts ---
+  var payoutAccountsLoaded = false;
+  function loadPayoutAccounts() {
+    if (payoutAccountsLoaded) return;
+    var select = document.getElementById('payouts-account');
+    fetch('/api/actual-accounts?detail=1').then(function (r) { return r.json(); }).then(function (accounts) {
+      select.innerHTML = '';
+      if (!accounts.length) {
+        select.innerHTML = '<option value="">Could not reach Actual Budget</option>';
+        return;
+      }
+      payoutAccountsLoaded = true;
+      var placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = 'Choose an Actual Budget account';
+      select.appendChild(placeholder);
+      // Accounts a bank syncs into first: that's where payouts land.
+      accounts.sort(function (a, b) { return (b.synced_by ? 1 : 0) - (a.synced_by ? 1 : 0); });
+      accounts.forEach(function (acc) {
+        var opt = document.createElement('option');
+        opt.value = acc.id;
+        opt.textContent = acc.name;
+        select.appendChild(opt);
+      });
+      if (accounts.filter(function (a) { return a.synced_by; }).length === 1) {
+        select.value = accounts[0].id;
+      }
+      checkPayoutsReady();
+    }).catch(function () {
+      select.innerHTML = '<option value="">Could not reach Actual Budget</option>';
+    });
+  }
+  function checkPayoutsReady() {
+    var key = document.getElementById('payouts-key');
+    var acct = document.getElementById('payouts-account');
+    var btn = document.getElementById('payouts-connect-btn');
+    var ready = key.value.trim().length > 10 && acct.value;
+    btn.disabled = !ready;
+    btn.style.background = ready ? '' : 'var(--surface2)';
+    btn.style.opacity = ready ? '1' : '0.5';
+  }
+  {% if request.args.get('mode') == 'payouts' or (request.method == 'POST' and request.form.get('action') == 'connect_payouts') %}
+  setMode('payouts');
+  {% endif %}
 
   // --- Provider credential fields ---
   var providerMeta = {{ balance_providers | tojson }};
