@@ -21,6 +21,8 @@ _TRANSACTION_BLOB = re.compile(
 def sanitize_logs(text):
     # Mask IBANs (2 letter country + 2 digits + up to 30 chars)
     text = re.sub(r'\b([A-Z]{2}\d{2})\w{4,}(\w{4})\b', r'\1****\2', text)
+    # Stripe keys (Stripe payouts): keep the kind, never the secret part
+    text = re.sub(r'\b((?:rk|sk|pk)_(?:live|test)_)[A-Za-z0-9]+', r'\1[redacted]', text)
     # Mask email addresses
     text = re.sub(r'\b(\w{2})\w*(@\w+\.\w+)', r'\1***\2', text)
     # Remove account and transaction objects from Enable Banking

@@ -237,8 +237,8 @@ class ChangeActualAccountRouteTest(unittest.TestCase):
         row = self._bank("Personal", "id-personal")
         data = self.client.get("/api/actual-accounts?detail=1").get_json()
         self.assertEqual(data, [
-            {"id": "id-personal", "name": "Personal", "synced_by": row},
-            {"id": "id-business", "name": "Business", "synced_by": None},
+            {"id": "id-personal", "name": "Personal", "synced_by": row, "synced_as": "transactions"},
+            {"id": "id-business", "name": "Business", "synced_by": None, "synced_as": None},
         ])
 
 

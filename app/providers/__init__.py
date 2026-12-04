@@ -1,6 +1,7 @@
 from .base import BalanceProvider
 from .etoro import EtoroProvider
 from .binance import BinanceProvider
+from .stripe_payouts import StripePayoutsProvider
 
 PROVIDERS = {
     "etoro": EtoroProvider,
@@ -8,8 +9,14 @@ PROVIDERS = {
 }
 
 
-def get_provider(name: str) -> BalanceProvider:
-    cls = PROVIDERS.get(name)
+# Not balance providers: these add rows to an account a bank already syncs.
+PAYOUT_PROVIDERS = {
+    "stripe": StripePayoutsProvider,
+}
+
+
+def get_provider(name: str):
+    cls = PROVIDERS.get(name) or PAYOUT_PROVIDERS.get(name)
     if not cls:
         raise ValueError(f"Unknown provider: {name}")
     return cls()
