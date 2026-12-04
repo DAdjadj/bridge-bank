@@ -264,9 +264,9 @@
       <input type="hidden" name="action" value="connect_payouts">
       <input type="hidden" name="provider_name" value="stripe">
       <div class="field-hint" style="margin:0 0 0.4rem;">Adds what Stripe is paying you to the account it lands in, dated the day it arrives. Sales still pending show as an estimate until Stripe makes the payout. When your bank's deposit comes in, it takes over the same row, so nothing shows twice. Bridge Budget counts these from their day; plain Actual Budget counts a future transaction as soon as it's added.</div>
-      <label>Stripe restricted key</label>
+      <label>Stripe key</label>
       <input type="password" name="cred_api_key" id="payouts-key" placeholder="rk_live_..." autocomplete="off" required oninput="checkPayoutsReady()">
-      <div class="field-hint">In Stripe, go to Developers &rarr; API keys &rarr; Create restricted key. Set Balance and Payouts to Read and leave everything else as None. <a href="https://dashboard.stripe.com/apikeys/create" target="_blank">Open Stripe &rarr;</a></div>
+      <div class="field-hint">In Stripe, go to Developers &rarr; API keys &rarr; Create secret key. Choose <b>Building your own integration</b>, then <b>Custom permissions</b>, set <b>Balance</b> and <b>Payouts</b> to Read and create the key. <a href="https://dashboard.stripe.com/apikeys/create" target="_blank">Open Stripe &rarr;</a></div>
       <label>Payouts land in</label>
       <select name="actual_account_id" id="payouts-account" required onchange="checkPayoutsReady()" style="width:100%;"><option value="">Loading accounts...</option></select>
       <div class="field-hint">The Actual Budget account your bank syncs into, where Stripe sends your money.</div>

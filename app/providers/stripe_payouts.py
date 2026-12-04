@@ -72,8 +72,9 @@ class StripePayoutsProvider:
     credential_fields = [
         {"key": "api_key", "label": "Stripe restricted key", "type": "password",
          "placeholder": "rk_live_...",
-         "help": "In Stripe, go to Developers → API keys → Create restricted key. Set Balance "
-                 "and Payouts to Read and leave everything else as None.",
+         "help": "In Stripe, go to Developers → API keys → Create secret key. Choose Building "
+                 "your own integration, then Custom permissions, set Balance and Payouts to Read "
+                 "and create the key.",
          "help_url": "https://dashboard.stripe.com/apikeys/create"},
     ]
 
