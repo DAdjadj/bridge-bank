@@ -34,6 +34,9 @@ PAYOUT_LOOKBACK_DAYS = 10
 # is about two weeks).
 PENDING_LOOKBACK_DAYS = 30
 DEFAULT_PAYOUT_DAYS = 2
+# Payouts made by hand count as regular with this many in this many days.
+REGULAR_PAYOUTS = 3
+REGULAR_WINDOW_DAYS = 30
 OPEN_PAYOUT = ("pending", "in_transit")
 GONE_PAYOUT = ("failed", "canceled")
 
@@ -202,11 +205,20 @@ def plan_upcoming(payouts, balance, txns, today, recent=None):
                         "status": status,
                         "note": f"Stripe payout on its way, arrives {short_day(arrives)}"})
 
-    # Estimates only make sense when Stripe pays out by itself. With no payout
-    # yet there is nothing to say when money would arrive, so none either.
-    if not any(p.get("automatic") for p in recent):
+    # With no payout yet there is nothing to say how this account gets paid.
+    if not recent:
         return out
-    lag = _payout_lag_days(recent)
+    # Automatic payouts: the money reaches the bank a few days after it becomes
+    # available, as the last payouts took. Payouts made by hand: dated the day
+    # the money can be paid out, the day the person pays it out.
+    automatic = any(p.get("automatic") for p in recent)
+    # Paid out by hand only now and then: no telling when, so no estimates
+    # (they would sit on a day that keeps moving). Same rule as Klartion.
+    regular = sum(1 for p in recent if p.get("status") == "paid" and p.get("created")
+                  and (today - _day(p["created"])).days <= REGULAR_WINDOW_DAYS) >= REGULAR_PAYOUTS
+    if not (automatic or regular):
+        return out
+    lag = _payout_lag_days(recent) if automatic else 0
     by_day = defaultdict(lambda: [Decimal(0), 0, set()])
     for t in txns:
         if t.get("status") != "pending" or t.get("currency") != currency:
@@ -214,7 +226,9 @@ def plan_upcoming(payouts, balance, txns, today, recent=None):
         if t.get("type") in ("payout", "payout_cancel", "payout_failure"):
             continue
         available = _day(t["available_on"])
-        arrives = _next_business_day(max(available, today) + datetime.timedelta(days=lag))
+        arrives = max(available, today)
+        if automatic:
+            arrives = _next_business_day(arrives + datetime.timedelta(days=lag))
         slot = by_day[arrives]
         slot[0] += _money(t.get("net", 0), currency)
         if t.get("type") in ("charge", "payment"):
@@ -225,7 +239,8 @@ def plan_upcoming(payouts, balance, txns, today, recent=None):
                          for part in (balance or {}).get("available") or []
                          if part.get("currency") == currency), Decimal(0))
     if available_now > 0:
-        arrives = _next_business_day(today + datetime.timedelta(days=max(lag, 1)))
+        arrives = (_next_business_day(today + datetime.timedelta(days=max(lag, 1)))
+                   if automatic else today)
         by_day[arrives][0] += available_now
     for arrives, (amount, sales, sold_on) in sorted(by_day.items()):
         if amount <= 0:

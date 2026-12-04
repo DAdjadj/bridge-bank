@@ -79,17 +79,32 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(est["key"], "est:2026-12-07")
         self.assertEqual(est["note"], "Stripe estimate: 2 sales on 2 Dec, 3 Dec, expected Mon 7 Dec")
 
-    def test_no_estimates_for_manual_payouts(self):
+    def test_manual_payouts_date_estimates_on_the_available_day(self):
+        """Paid out by hand: dated the day the money can be withdrawn, no lag."""
         manual = [dict(p, automatic=False) for p in HISTORY]
-        self.assertEqual(self.plan(manual, [sale(2831, (2026, 12, 2), (2026, 12, 4))]), [])
+        [est] = self.plan(manual, [sale(2880, (2026, 12, 1), (2026, 12, 8), kind="payment"),
+                                   sale(2831, (2026, 12, 3), (2026, 12, 8))])
+        self.assertEqual(est["date"], datetime.date(2026, 12, 8))
+        self.assertEqual(est["amount"], Decimal("57.11"))
 
     def test_no_estimates_before_stripe_ever_paid_out(self):
         self.assertEqual(self.plan([], [sale(2831, (2026, 12, 2), (2026, 12, 4))], available=1000), [])
 
-    def test_manual_payout_history_outside_the_window_still_counts(self):
+    def test_manual_available_money_is_today_when_payouts_are_regular(self):
         manual = [dict(p, automatic=False) for p in HISTORY]
         balance = {"available": [{"amount": 1000, "currency": "eur"}]}
-        self.assertEqual(plan_upcoming([], balance, [], TODAY, recent=manual), [])
+        [est] = plan_upcoming([], balance, [], TODAY, recent=manual)
+        self.assertEqual(est["date"], TODAY)
+
+    def test_rare_manual_payouts_get_no_estimates(self):
+        rare = [dict(p, automatic=False) for p in HISTORY[:2]]
+        self.assertEqual(plan_upcoming([], {"available": []},
+                                       [sale(2831, (2026, 12, 3), (2026, 12, 8))], TODAY, recent=rare), [])
+
+    def test_manual_available_money_is_left_out_when_payouts_are_rare(self):
+        rare = [dict(HISTORY[0], automatic=False, created=ts(2026, 9, 1))]
+        balance = {"available": [{"amount": 1000, "currency": "eur"}]}
+        self.assertEqual(plan_upcoming([], balance, [], TODAY, recent=rare), [])
 
     def test_money_already_available_goes_with_the_next_payout(self):
         [est] = self.plan(HISTORY, available=1000)
