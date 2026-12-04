@@ -34,6 +34,9 @@ PAYOUT_LOOKBACK_DAYS = 10
 # is about two weeks).
 PENDING_LOOKBACK_DAYS = 30
 DEFAULT_PAYOUT_DAYS = 2
+# Payouts made by hand count as regular with this many in this many days.
+REGULAR_PAYOUTS = 3
+REGULAR_WINDOW_DAYS = 30
 OPEN_PAYOUT = ("pending", "in_transit")
 GONE_PAYOUT = ("failed", "canceled")
 
@@ -209,6 +212,12 @@ def plan_upcoming(payouts, balance, txns, today, recent=None):
     # available, as the last payouts took. Payouts made by hand: dated the day
     # the money can be paid out, the day the person pays it out.
     automatic = any(p.get("automatic") for p in recent)
+    # Paid out by hand only now and then: no telling when, so no estimates
+    # (they would sit on a day that keeps moving). Same rule as Klartion.
+    regular = sum(1 for p in recent if p.get("status") == "paid" and p.get("created")
+                  and (today - _day(p["created"])).days <= REGULAR_WINDOW_DAYS) >= REGULAR_PAYOUTS
+    if not (automatic or regular):
+        return out
     lag = _payout_lag_days(recent) if automatic else 0
     by_day = defaultdict(lambda: [Decimal(0), 0, set()])
     for t in txns:
@@ -229,11 +238,7 @@ def plan_upcoming(payouts, balance, txns, today, recent=None):
     available_now = sum((_money(part.get("amount", 0), currency)
                          for part in (balance or {}).get("available") or []
                          if part.get("currency") == currency), Decimal(0))
-    # Paid out by hand, it is only counted when payouts are regular: someone
-    # who rarely pays out would otherwise see a row that moves day after day.
-    regular = sum(1 for p in recent if p.get("created") and
-                  (today - _day(p["created"])).days <= 30) >= 3
-    if available_now > 0 and (automatic or regular):
+    if available_now > 0:
         arrives = (_next_business_day(today + datetime.timedelta(days=max(lag, 1)))
                    if automatic else today)
         by_day[arrives][0] += available_now

@@ -96,6 +96,11 @@ class PlanTest(unittest.TestCase):
         [est] = plan_upcoming([], balance, [], TODAY, recent=manual)
         self.assertEqual(est["date"], TODAY)
 
+    def test_rare_manual_payouts_get_no_estimates(self):
+        rare = [dict(p, automatic=False) for p in HISTORY[:2]]
+        self.assertEqual(plan_upcoming([], {"available": []},
+                                       [sale(2831, (2026, 12, 3), (2026, 12, 8))], TODAY, recent=rare), [])
+
     def test_manual_available_money_is_left_out_when_payouts_are_rare(self):
         rare = [dict(HISTORY[0], automatic=False, created=ts(2026, 9, 1))]
         balance = {"available": [{"amount": 1000, "currency": "eur"}]}
