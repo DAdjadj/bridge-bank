@@ -250,22 +250,40 @@ class HistoryWindowTest(unittest.TestCase):
             r.raise_for_status.side_effect = requests.HTTPError(response=r)
         return r
 
-    def test_strategy_longest_is_requested(self):
+    def test_plain_request_goes_first(self):
+        # strategy=longest makes Revolut answer with only the last days of the
+        # window, so a pending transaction that books later is never seen.
         import datetime
         with patch("app.sync.requests.get", return_value=self._resp(200)) as g, \
              patch("app.sync._make_headers", return_value={}):
             _fetch_transactions("uid", datetime.date(2026, 1, 1))
-        params = g.call_args.kwargs["params"]
-        self.assertEqual(params.get("strategy"), "longest")
+        self.assertEqual(g.call_count, 1)
+        self.assertNotIn("strategy", g.call_args.kwargs["params"])
 
-    def test_strategy_rejection_falls_back_to_plain_request(self):
+    def test_period_error_asks_for_the_longest_period(self):
         import datetime
-        rejected = self._resp(422, text='{"error": "WRONG_REQUEST_PARAMETERS", "message": "strategy"}')
+        refused = self._resp(422, text='{"error": "WRONG_TRANSACTIONS_PERIOD", "message": "Wrong transactions period requested"}')
         ok = self._resp(200, {"transactions": [{"x": 1}]})
-        with patch("app.sync.requests.get", side_effect=[rejected, ok]) as g, \
+        old_start = datetime.date.today() - datetime.timedelta(days=300)
+        with patch("app.sync.requests.get", side_effect=[refused, ok]) as g, \
              patch("app.sync._make_headers", return_value={}), \
              patch("app.sync.time.sleep"):
-            txns = _fetch_transactions("uid", datetime.date(2026, 1, 1))
+            txns = _fetch_transactions("uid", old_start)
+        self.assertEqual(len(txns), 1)
+        params = g.call_args.kwargs["params"]
+        self.assertEqual(params.get("strategy"), "longest")
+        self.assertEqual(params["date_from"], old_start.isoformat())
+
+    def test_strategy_rejection_falls_back_to_clamped_plain_request(self):
+        import datetime
+        refused = self._resp(422, text='{"error": "WRONG_TRANSACTIONS_PERIOD"}')
+        rejected = self._resp(422, text='{"error": "WRONG_REQUEST_PARAMETERS", "message": "strategy"}')
+        ok = self._resp(200, {"transactions": [{"x": 1}]})
+        old_start = datetime.date.today() - datetime.timedelta(days=300)
+        with patch("app.sync.requests.get", side_effect=[refused, rejected, ok]) as g, \
+             patch("app.sync._make_headers", return_value={}), \
+             patch("app.sync.time.sleep"):
+            txns = _fetch_transactions("uid", old_start)
         self.assertEqual(len(txns), 1)
         self.assertNotIn("strategy", g.call_args.kwargs["params"])
 
@@ -274,12 +292,24 @@ class HistoryWindowTest(unittest.TestCase):
         refused = self._resp(422, text='{"error": "WRONG_TRANSACTIONS_PERIOD", "message": "Wrong transactions period requested"}')
         ok = self._resp(200)
         old_start = datetime.date.today() - datetime.timedelta(days=300)
-        with patch("app.sync.requests.get", side_effect=[refused, ok]) as g, \
+        with patch("app.sync.requests.get", side_effect=[refused, refused, ok]) as g, \
              patch("app.sync._make_headers", return_value={}), \
              patch("app.sync.time.sleep"):
             _fetch_transactions("uid", old_start)
-        retried_from = datetime.date.fromisoformat(g.call_args.kwargs["params"]["date_from"])
+        params = g.call_args.kwargs["params"]
+        self.assertNotIn("strategy", params)
+        retried_from = datetime.date.fromisoformat(params["date_from"])
         self.assertGreaterEqual(retried_from, datetime.date.today() - datetime.timedelta(days=89))
+
+    def test_other_errors_are_not_retried(self):
+        import datetime
+        refused = self._resp(422, text='{"error": "ASPSP_ERROR"}')
+        with patch("app.sync.requests.get", return_value=refused) as g, \
+             patch("app.sync._make_headers", return_value={}), \
+             patch("app.sync.time.sleep"):
+            with self.assertRaises(requests.HTTPError):
+                _fetch_transactions("uid", datetime.date(2026, 1, 1))
+        self.assertEqual(g.call_count, 1)
 
     def test_recent_window_does_not_retry_on_period_error(self):
         import datetime

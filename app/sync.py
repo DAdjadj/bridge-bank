@@ -394,31 +394,45 @@ def _fetch_transactions(account_uid, date_from):
 def _fetch_with_fallbacks(account_uid, date_from, extra_headers):
     """Fetch transactions, tolerating banks' unattended-history limits.
 
+    The plain request goes first, because it is the only one that returns
+    exactly the window asked for. strategy=longest used to go first, and at
+    Revolut that answer holds only the last two or three days whatever
+    date_from says: a pending transaction that booked later than that was never
+    seen as booked, so it stayed uncleared in Actual for good.
+
     Outside the short window right after SCA, many banks (ING NL among them)
     only serve ~90 days of history to unattended fetches; requesting more
     returns 422 WRONG_TRANSACTIONS_PERIOD, and a stale pending transaction in
     pending_map can drag date_from past that boundary months after connecting.
-    strategy=longest asks Enable Banking to clamp to whatever the bank allows
-    instead of erroring. Two fallbacks: banks that reject the strategy hint
-    get a plain request, and a WRONG_TRANSACTIONS_PERIOD anyway is retried
-    with the window clamped to 89 days."""
+    Only then is strategy=longest asked for, so Enable Banking clamps to
+    whatever the bank allows instead of erroring. If the bank refuses that too
+    (or rejects the hint), the window is clamped to 89 days and asked plainly."""
+    try:
+        return _fetch_transactions_once(account_uid, date_from, use_strategy=False, extra_headers=extra_headers)
+    except requests.HTTPError as e:
+        if "WRONG_TRANSACTIONS_PERIOD" not in _error_body(e):
+            raise
+        period_error = e
+    log.warning("Bank refused history from %s (unattended limit); asking for the longest period it allows",
+                date_from.isoformat())
     try:
         return _fetch_transactions_once(account_uid, date_from, use_strategy=True, extra_headers=extra_headers)
     except requests.HTTPError as e:
-        body = (getattr(e.response, "text", "") or "").upper() if e.response is not None else ""
-        status = e.response.status_code if e.response is not None else 0
-        if status in (400, 422) and ("STRATEGY" in body or "WRONG_REQUEST_PARAMETERS" in body):
-            log.warning("Bank rejected the transactions strategy hint; retrying without it")
-            return _fetch_transactions_once(account_uid, date_from, use_strategy=False, extra_headers=extra_headers)
-        if "WRONG_TRANSACTIONS_PERIOD" in body:
-            clamped = max(date_from, datetime.date.today() - datetime.timedelta(days=89))
-            if clamped != date_from:
-                log.warning("Bank refused history from %s (unattended limit); retrying from %s",
-                            date_from.isoformat(), clamped.isoformat())
-                return _fetch_transactions_once(account_uid, clamped, use_strategy=True, extra_headers=extra_headers)
-        raise
+        body, status = _error_body(e), (e.response.status_code if e.response is not None else 0)
+        refused_again = "WRONG_TRANSACTIONS_PERIOD" in body or (
+            status in (400, 422) and ("STRATEGY" in body or "WRONG_REQUEST_PARAMETERS" in body))
+        if not refused_again:
+            raise
+    clamped = max(date_from, datetime.date.today() - datetime.timedelta(days=89))
+    if clamped == date_from:
+        raise period_error
+    log.warning("Retrying from %s", clamped.isoformat())
+    return _fetch_transactions_once(account_uid, clamped, use_strategy=False, extra_headers=extra_headers)
 
-def _fetch_transactions_once(account_uid, date_from, use_strategy=True, extra_headers=None):
+def _error_body(exc):
+    return (getattr(exc.response, "text", "") or "").upper() if exc.response is not None else ""
+
+def _fetch_transactions_once(account_uid, date_from, use_strategy=False, extra_headers=None):
     headers = {**_make_headers(), **(extra_headers or {})}
     base_params = {"date_from": date_from.isoformat(), "date_to": datetime.date.today().isoformat()}
     if use_strategy:
