@@ -102,8 +102,8 @@ def day(n):
 
 
 def fetch_of(*rows):
-    """rows: (day, euros, payee) as the bank sends them in this fetch."""
-    return FetchedBookings([(day(d), amount, payee) for d, amount, payee in rows])
+    """rows: (day, euros, payee[, ref]) as the bank sends them in this fetch."""
+    return FetchedBookings([(day(r[0]), r[1], r[2], r[3] if len(r) > 3 else None) for r in rows])
 
 
 class DateCorrectedReferenceTest(unittest.TestCase):
@@ -165,10 +165,35 @@ class DateCorrectedReferenceTest(unittest.TestCase):
 
     def test_still_never_takes_a_copy_whose_reference_is_sent(self):
         existing = [txn("a", -1250, "ALBERT HEIJN 1234", 4, "ref-1")]
-        fetched = fetch_of((3, -1.00, "OTHER"), (5, -12.50, "ALBERT HEIJN 1234"))
+        fetched = fetch_of((3, -1.00, "OTHER"), (4, -12.50, "ALBERT HEIJN 1234", "ref-1"),
+                           (5, -12.50, "ALBERT HEIJN 1234", "new-1"))
 
         self.assertIsNone(self.match(existing, fetched, 5, -12.50, "ALBERT HEIJN 1234",
                                      live={"ref-1", "new-1"}))
+
+    def test_a_reference_handed_to_another_booking_no_longer_protects_the_copy(self):
+        """Position-built references: the bank moved the first booking of the
+        4th to the 5th, so the 4th's other booking now carries its reference."""
+        existing = [txn("a", -1250, "ICA MAXI", 4, "20261004-1")]
+        fetched = fetch_of((4, -3.00, "PRESSBYRAN", "20261004-1"),
+                           (5, -12.50, "ICA MAXI", "20261005-1"))
+
+        self.assertIs(self.match(existing, fetched, 5, -12.50, "ICA MAXI",
+                                 live={"20261004-1", "20261005-1"}), existing[0])
+
+    def test_ignores_a_pending_copy_on_another_day(self):
+        existing = [txn("a", -1250, "ALBERT HEIJN 1234", 4, "old-1")]
+        existing[0].cleared = False
+        fetched = fetch_of((3, -1.00, "OTHER"), (5, -12.50, "ALBERT HEIJN 1234"))
+
+        self.assertIsNone(self.match(existing, fetched, 5, -12.50, "ALBERT HEIJN 1234"))
+
+    def test_ignores_a_split_copy_on_another_day(self):
+        existing = [txn("a", -1250, "ALBERT HEIJN 1234", 4, "old-1")]
+        existing[0].is_parent = 1
+        fetched = fetch_of((3, -1.00, "OTHER"), (5, -12.50, "ALBERT HEIJN 1234"))
+
+        self.assertIsNone(self.match(existing, fetched, 5, -12.50, "ALBERT HEIJN 1234"))
 
     def test_without_a_fetch_the_window_stays_one_day(self):
         existing = [txn("a", -1250, "ALBERT HEIJN 1234", 4, "old-1")]

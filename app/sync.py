@@ -54,6 +54,11 @@ DUPLICATE_MATCH_WINDOW_DAYS = 0
 # bank no longer sends, dated inside the fetched window, with no booking of its
 # own left on its old day, can be matched this far apart.
 RENUMBERED_MATCH_WINDOW_DAYS = 3
+# Every sync after the first fetches these extra days before the last sync day,
+# so a correction the bank makes to a recent booking is seen and matched
+# (Enable Banking's advice: re-check recent days on each sync). Never earlier
+# than the account's start date.
+RECHECK_DAYS = RENUMBERED_MATCH_WINDOW_DAYS
 # A payment added by hand (the Bridge Budget app adds one the moment someone
 # pays with Apple Pay) is dated the day it was made; the bank can post it a few
 # days later or, with a value date, a day earlier.
@@ -758,19 +763,33 @@ def _get_entry_ref(t):
     return t.get("entry_reference") or t.get("transaction_id") or ""
 
 class FetchedBookings:
-    """What one fetch covered: its earliest date and every (date, cents, payee)
-    it holds. A renumbered copy on another day is only taken when the fetch
-    reached its day (so its missing reference means something) and holds no
-    booking of its own there (so it was not simply renumbered in place)."""
+    """What one fetch covered: its earliest date, every (date, cents, payee)
+    and every (reference, cents, payee) it holds. A renumbered copy on another
+    day is only taken when the fetch reached its day (so its missing reference
+    means something) and holds no booking of its own there (so it was not
+    simply renumbered in place).
+
+    A reference Enable Banking builds from a booking's position in its day
+    moves to another booking when the bank reorders or redates that day, so a
+    copy's old reference only counts as still sent when it comes with the
+    copy's own amount and payee."""
 
     def __init__(self, rows):
         self.signatures = set()
+        self.refs = set()
         self.start = None
-        for date, amount, payee in rows:
+        for date, amount, payee, ref in rows:
             cents = round(decimal.Decimal(amount) * 100)
-            self.signatures.add((date, cents, (payee or "").strip()))
+            payee = (payee or "").strip()
+            self.signatures.add((date, cents, payee))
+            if ref:
+                self.refs.add((ref, cents, payee))
             if self.start is None or date < self.start:
                 self.start = date
+
+    def sends(self, ref, cents, payee):
+        """True when this fetch still carries ref for that same booking."""
+        return (ref, cents, payee) in self.refs
 
     def explains(self, date, cents, payee):
         """True when this fetch still has a booking on that day for that copy."""
@@ -809,7 +828,8 @@ def _find_imported_duplicate(existing, claimed_ids, date, amount, imported_payee
     RENUMBERED_MATCH_WINDOW_DAYS away, for a bank that corrected a booking date
     and so changed the reference Enable Banking built from it. A copy on another
     day is skipped when the fetch did not reach that day or still holds a
-    booking on it with the same amount and payee: that booking is its own.
+    booking on it with the same amount and payee (that booking is its own), and
+    when it is still pending or split, which only ever match on the same day.
     """
     target_amount = round(decimal.Decimal(amount) * 100)
     wanted        = (imported_payee or "").strip()
@@ -822,7 +842,10 @@ def _find_imported_duplicate(existing, claimed_ids, date, amount, imported_payee
             continue
         if live_refs is not None:
             old_ref = getattr(t, "financial_id", None)
-            if not old_ref or old_ref in live_refs:
+            if not old_ref:
+                continue
+            if old_ref in live_refs and (fetched is None or fetched.sends(
+                    old_ref, t.amount, (t.imported_description or "").strip())):
                 continue
         if t.amount != target_amount:
             continue
@@ -832,7 +855,8 @@ def _find_imported_duplicate(existing, claimed_ids, date, amount, imported_payee
         distance  = abs((copy_date - date).days)
         if distance > window:
             continue
-        if distance and (not fetched.covers(copy_date)
+        if distance and (not t.cleared or getattr(t, "is_parent", 0)
+                         or not fetched.covers(copy_date)
                          or fetched.explains(copy_date, target_amount, wanted)):
             continue
         candidates.append((distance, t))
@@ -2033,9 +2057,16 @@ def _sync_account(account, state):
         state["accounts"] = {}
     acct_state = state["accounts"].get(account_id, {})
 
-    last = acct_state.get("last_sync_date") or account.get("start_sync_date") or config.START_SYNC_DATE or None
+    last_synced = acct_state.get("last_sync_date")
+    start = account.get("start_sync_date") or config.START_SYNC_DATE or None
+    last = last_synced or start
     if last:
         date_from = datetime.date.fromisoformat(last)
+        if last_synced:
+            recheck = date_from - datetime.timedelta(days=RECHECK_DAYS)
+            if start:
+                recheck = max(recheck, datetime.date.fromisoformat(start[:10]))
+            date_from = min(date_from, recheck)
     else:
         date_from = datetime.date.today() - datetime.timedelta(days=30)
         log.warning("No start date configured for %s — defaulting to last 30 days. To change this, set a start date in the Bank page.", bank_label)
@@ -2094,7 +2125,8 @@ def _sync_account(account, state):
             for txn in raw:
                 try:
                     fetched_rows.append((_parse_date(txn, prefer_transaction_date),
-                                         _parse_amount(txn), _parse_payee(txn)))
+                                         _parse_amount(txn), _parse_payee(txn),
+                                         _get_entry_ref(txn)))
                 except Exception:
                     continue
             fetched = FetchedBookings(fetched_rows)
