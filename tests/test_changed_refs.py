@@ -8,7 +8,7 @@ alone then re-imports everything still inside the fetch window.
 import datetime
 import unittest
 
-from app.sync import _find_imported_duplicate
+from app.sync import FetchedBookings, _find_imported_duplicate
 
 
 class FakeTransaction:
@@ -94,6 +94,86 @@ class ChangedReferenceTest(unittest.TestCase):
         )
 
         self.assertIs(match, existing[0])
+
+
+
+def day(n):
+    return datetime.date(2026, 10, n)
+
+
+def fetch_of(*rows):
+    """rows: (day, euros, payee) as the bank sends them in this fetch."""
+    return FetchedBookings([(day(d), amount, payee) for d, amount, payee in rows])
+
+
+class DateCorrectedReferenceTest(unittest.TestCase):
+    """Enable Banking builds entry_reference from the booking date for banks with
+    no IDs of their own, so a bank correcting a booking date sends a new
+    reference on a new day (their November 2026 changelog)."""
+
+    def match(self, existing, fetched, booking_day, amount, payee, claimed=None, live=None):
+        return _find_imported_duplicate(
+            existing, claimed if claimed is not None else set(), day(booking_day), amount, payee,
+            live_refs=live if live is not None else {"new-1"}, fetched=fetched,
+        )
+
+    def test_matches_a_copy_the_bank_moved_to_the_next_day(self):
+        existing = [txn("a", -1250, "ALBERT HEIJN 1234", 4, "old-1")]
+        fetched = fetch_of((3, -12.50, "OTHER"), (5, -12.50, "ALBERT HEIJN 1234"))
+
+        self.assertIs(self.match(existing, fetched, 5, -12.50, "ALBERT HEIJN 1234"), existing[0])
+
+    def test_matches_a_copy_the_bank_moved_back_a_day(self):
+        existing = [txn("a", -1250, "ALBERT HEIJN 1234", 5, "old-1")]
+        fetched = fetch_of((2, -1.00, "OTHER"), (4, -12.50, "ALBERT HEIJN 1234"))
+
+        self.assertIs(self.match(existing, fetched, 4, -12.50, "ALBERT HEIJN 1234"), existing[0])
+
+    def test_ignores_a_copy_more_than_three_days_away(self):
+        existing = [txn("a", -1250, "ALBERT HEIJN 1234", 1, "old-1")]
+        fetched = fetch_of((1, -1.00, "OTHER"), (5, -12.50, "ALBERT HEIJN 1234"))
+
+        self.assertIsNone(self.match(existing, fetched, 5, -12.50, "ALBERT HEIJN 1234"))
+
+    def test_ignores_a_copy_from_before_the_fetch_reached(self):
+        """Yesterday's coffee is missing from the fetch only because the fetch
+        started today: today's coffee is a new purchase."""
+        existing = [txn("a", -250, "CAFE DE PIJP", 3, "old-1")]
+        fetched = fetch_of((4, -2.50, "CAFE DE PIJP"))
+
+        self.assertIsNone(self.match(existing, fetched, 4, -2.50, "CAFE DE PIJP"))
+
+    def test_ignores_a_copy_whose_own_day_still_has_its_booking(self):
+        """A bank renumbering every fetch (Bankinter PT) sends Monday's coffee
+        back on Monday: Tuesday's coffee must not take Monday's copy."""
+        existing = [txn("a", -250, "CAFE DE PIJP", 4, "old-1")]
+        fetched = fetch_of((4, -2.50, "CAFE DE PIJP"), (5, -2.50, "CAFE DE PIJP"))
+
+        self.assertIsNone(self.match(existing, fetched, 5, -2.50, "CAFE DE PIJP",
+                                     live={"new-1", "new-2"}))
+        self.assertIs(self.match(existing, fetched, 4, -2.50, "CAFE DE PIJP",
+                                 live={"new-1", "new-2"}), existing[0])
+
+    def test_prefers_the_same_day_copy(self):
+        existing = [
+            txn("a", -250, "CAFE DE PIJP", 4, "old-1"),
+            txn("b", -250, "CAFE DE PIJP", 5, "old-2"),
+        ]
+        fetched = fetch_of((3, -1.00, "OTHER"), (5, -2.50, "CAFE DE PIJP"))
+
+        self.assertIs(self.match(existing, fetched, 5, -2.50, "CAFE DE PIJP"), existing[1])
+
+    def test_still_never_takes_a_copy_whose_reference_is_sent(self):
+        existing = [txn("a", -1250, "ALBERT HEIJN 1234", 4, "ref-1")]
+        fetched = fetch_of((3, -1.00, "OTHER"), (5, -12.50, "ALBERT HEIJN 1234"))
+
+        self.assertIsNone(self.match(existing, fetched, 5, -12.50, "ALBERT HEIJN 1234",
+                                     live={"ref-1", "new-1"}))
+
+    def test_without_a_fetch_the_window_stays_one_day(self):
+        existing = [txn("a", -1250, "ALBERT HEIJN 1234", 4, "old-1")]
+
+        self.assertIsNone(self.match(existing, None, 5, -12.50, "ALBERT HEIJN 1234"))
 
 
 if __name__ == "__main__":

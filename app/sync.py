@@ -47,6 +47,13 @@ COUNTERPARTY_IBAN_KEEP_DAYS = 120
 # ever matches its own earlier import on the same day. Anything wider would let
 # a genuine repeat purchase later in the week be swallowed as a duplicate.
 DUPLICATE_MATCH_WINDOW_DAYS = 0
+# The exception: a booking the bank renumbered because it corrected the booking
+# date. Enable Banking makes up entry_reference from the booking date for banks
+# that have no IDs of their own, so a date fix arrives as a new reference on a
+# new day (their November 2026 changelog). Only a copy whose old reference the
+# bank no longer sends, dated inside the fetched window, with no booking of its
+# own left on its old day, can be matched this far apart.
+RENUMBERED_MATCH_WINDOW_DAYS = 3
 # A payment added by hand (the Bridge Budget app adds one the moment someone
 # pays with Apple Pay) is dated the day it was made; the bank can post it a few
 # days later or, with a value date, a day earlier.
@@ -750,7 +757,31 @@ def _parse_notes(t):
 def _get_entry_ref(t):
     return t.get("entry_reference") or t.get("transaction_id") or ""
 
-def _find_imported_duplicate(existing, claimed_ids, date, amount, imported_payee, live_refs=None):
+class FetchedBookings:
+    """What one fetch covered: its earliest date and every (date, cents, payee)
+    it holds. A renumbered copy on another day is only taken when the fetch
+    reached its day (so its missing reference means something) and holds no
+    booking of its own there (so it was not simply renumbered in place)."""
+
+    def __init__(self, rows):
+        self.signatures = set()
+        self.start = None
+        for date, amount, payee in rows:
+            cents = round(decimal.Decimal(amount) * 100)
+            self.signatures.add((date, cents, (payee or "").strip()))
+            if self.start is None or date < self.start:
+                self.start = date
+
+    def explains(self, date, cents, payee):
+        """True when this fetch still has a booking on that day for that copy."""
+        return (date, cents, payee) in self.signatures
+
+    def covers(self, date):
+        return self.start is not None and date >= self.start
+
+
+def _find_imported_duplicate(existing, claimed_ids, date, amount, imported_payee, live_refs=None,
+                             fetched=None):
     """Find the copy we already imported of a booking we cannot match by reference.
 
     entry_reference is optional in the underlying spec and some banks leave it
@@ -773,9 +804,18 @@ def _find_imported_duplicate(existing, claimed_ids, date, amount, imported_payee
     candidates: imported by us (financial_id set) and with a reference absent
     from the current fetch. A copy whose reference is still live belongs to a
     different booking, so for a bank that works nothing can ever qualify.
+
+    fetched (a FetchedBookings) widens that renumbered case to copies up to
+    RENUMBERED_MATCH_WINDOW_DAYS away, for a bank that corrected a booking date
+    and so changed the reference Enable Banking built from it. A copy on another
+    day is skipped when the fetch did not reach that day or still holds a
+    booking on it with the same amount and payee: that booking is its own.
     """
     target_amount = round(decimal.Decimal(amount) * 100)
     wanted        = (imported_payee or "").strip()
+    window        = DUPLICATE_MATCH_WINDOW_DAYS
+    if live_refs is not None and fetched is not None:
+        window = RENUMBERED_MATCH_WINDOW_DAYS
     candidates    = []
     for t in existing:
         if str(t.id) in claimed_ids or t.is_child:
@@ -788,9 +828,14 @@ def _find_imported_duplicate(existing, claimed_ids, date, amount, imported_payee
             continue
         if (t.imported_description or "").strip() != wanted:
             continue
-        distance = abs((t.get_date() - date).days)
-        if distance <= DUPLICATE_MATCH_WINDOW_DAYS:
-            candidates.append((distance, t))
+        copy_date = t.get_date()
+        distance  = abs((copy_date - date).days)
+        if distance > window:
+            continue
+        if distance and (not fetched.covers(copy_date)
+                         or fetched.explains(copy_date, target_amount, wanted)):
+            continue
+        candidates.append((distance, t))
     if not candidates:
         return None
     candidates.sort(key=lambda pair: pair[0])
@@ -2045,6 +2090,15 @@ def _sync_account(account, state):
             prefer_transaction_date = bool(account.get("prefer_transaction_date"))
             iban_in_notes = _config_flag("IBAN_IN_NOTES", False)
 
+            fetched_rows = []
+            for txn in raw:
+                try:
+                    fetched_rows.append((_parse_date(txn, prefer_transaction_date),
+                                         _parse_amount(txn), _parse_payee(txn)))
+                except Exception:
+                    continue
+            fetched = FetchedBookings(fetched_rows)
+
             with _actual_phase(bank_label, "reconcile fetched transactions"):
                 for txn in raw:
                     try:
@@ -2135,6 +2189,7 @@ def _sync_account(account, state):
                                 duplicate = _find_imported_duplicate(
                                     existing, claimed_ids, date, amount, payee,
                                     live_refs=live_refs if ref else None,
+                                    fetched=fetched if ref else None,
                                 )
                                 if duplicate is not None:
                                     claimed_ids.add(str(duplicate.id))
@@ -2143,6 +2198,11 @@ def _sync_account(account, state):
                                                  "(%s -> %s); kept the existing copy",
                                                  bank_label, duplicate.financial_id, ref)
                                         duplicate.financial_id = ref
+                                        if duplicate.get_date() != date:
+                                            log.info("%s: bank corrected its booking date "
+                                                     "(%s -> %s); moved the existing copy",
+                                                     bank_label, duplicate.get_date(), date)
+                                            duplicate.set_date(date)
                                         imported_refs.add(ref)
                                         for k, v in list(pending_map.items()):
                                             if v == str(duplicate.id):
