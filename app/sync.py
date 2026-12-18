@@ -1863,6 +1863,11 @@ def _apply_payout_rows(session, account_obj, existing, rows, upcoming, today):
              and (k.startswith("est:") or k in gone)]
 
     claimed = {e.get("txn") for e in rows.values() if e.get("txn")}
+    # Deposits that already stand for a payout. One that took over an estimate
+    # does not yet: the bank syncs first, so it can arrive before Stripe is seen
+    # to have made the payout, and that payout must find it.
+    paid_out = {e.get("txn") for k, e in rows.items()
+                if e.get("txn") and not (k.startswith("est:") and e.get("done"))}
     for key, u in sorted(wanted.items(), key=lambda kv: kv[1]["date"]):
         amount = float(u["amount"])
         entry = rows.get(key)
@@ -1877,9 +1882,10 @@ def _apply_payout_rows(session, account_obj, existing, rows, upcoming, today):
         if t is None:
             match = _typed_by_hand(existing, u["date"], amount, claimed)
             if match is None and u["kind"] == "payout":
-                match = _bank_already_has(existing, u["date"], amount, claimed)
+                match = _bank_already_has(existing, u["date"], amount, paid_out)
             if match is not None:
                 claimed.add(str(match.id))
+                paid_out.add(str(match.id))
                 rows[key] = {"txn": str(match.id), "date": u["date"].isoformat(), "done": True}
                 continue
             t = create_transaction(session, u["date"], account_obj, "Stripe", u["note"],
@@ -1915,10 +1921,11 @@ def _apply_payout_rows(session, account_obj, existing, rows, upcoming, today):
         t = live(entry)
         if t is None or t.get_date() >= today:
             continue
-        deposit = _bank_already_has(existing, t.get_date(), t.get_amount(), claimed)
+        deposit = _bank_already_has(existing, t.get_date(), t.get_amount(), paid_out)
         if deposit is not None:
-            claimed.add(str(deposit.id))
+            paid_out.add(str(deposit.id))
             t.delete()
+            entry["txn"] = str(deposit.id)
             entry["done"] = True
             removed += 1
 

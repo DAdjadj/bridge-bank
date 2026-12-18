@@ -314,6 +314,51 @@ class PayoutRowsTest(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(sorted(t.financial_id or "" for t in rows), ["", "ref-1"])
 
+    def on_day(self, day, *rows):
+        with patch.object(sync.datetime, "date", wraps=datetime.date) as d:
+            d.today.return_value = datetime.date(2026, 12, day)
+            self.stripe(*rows)
+
+    def test_deposit_that_took_over_the_estimate_is_the_payout(self):
+        """The bank syncs before Stripe, so a same-day payout's deposit can take
+        over the estimate before Stripe is seen to have made the payout."""
+        self.stripe(self.po("est:2026-12-15", 38.49, 15, kind="estimate"))
+        self.bank(bank_deposit("ref-1", 38.49, 15))
+        self.on_day(15, self.po("po_1", 38.49, 15))
+        [t] = self.rows()
+        self.assertEqual(t.financial_id, "ref-1")
+        self.on_day(16)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_one_deposit_answers_for_one_payout_only(self):
+        self.stripe(self.po("est:2026-12-15", 38.49, 15, kind="estimate"))
+        self.bank(bank_deposit("ref-1", 38.49, 15))
+        self.on_day(15, self.po("po_1", 38.49, 15), self.po("po_2", 38.49, 16))
+        self.assertEqual(sorted(t.financial_id or "" for t in self.rows()), ["", "ref-1"])
+
+    def test_a_new_estimate_of_the_same_amount_still_shows(self):
+        self.stripe(self.po("est:2026-12-15", 38.49, 15, kind="estimate"))
+        self.bank(bank_deposit("ref-1", 38.49, 15))
+        self.on_day(15, self.po("po_1", 38.49, 15),
+                    self.po("est:2026-12-17", 38.49, 17, kind="estimate"))
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_a_double_left_by_an_earlier_version_is_removed(self):
+        self.stripe(self.po("est:2026-12-15", 38.49, 15, kind="estimate"))
+        self.bank(bank_deposit("ref-1", 38.49, 15))
+        extra = create_transaction(self.session, datetime.date(2026, 12, 15), self.account, "Stripe",
+                                   "Stripe payout on its way, arrives Tue 15 Dec",
+                                   amount=38.49, cleared=False)
+        self.session.commit()
+        rows = self.state["accounts"]["2"]["payout_rows"]
+        rows["est:2026-12-15"]["done"] = True
+        rows["po_1"] = {"txn": str(extra.id), "date": "2026-12-15", "done": False}
+        self.on_day(18)
+        [t] = self.rows()
+        self.assertEqual(t.financial_id, "ref-1")
+        self.on_day(19)
+        self.assertEqual(len(self.rows()), 1)
+
     def test_disconnect_takes_rows_no_bank_took_over(self):
         self.stripe(self.po("po_1", 28.34, 5), self.po("po_2", 10.00, 9))
         self.bank(bank_deposit("ref-1", 28.34, 5))
